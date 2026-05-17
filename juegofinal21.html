@@ -588,8 +588,10 @@ const WDATA = {
   flashbang: { name: 'FLASHBANG', type: 'throwable', id: 'flashbang' },
   smoke:     { name: 'HUMO', type: 'throwable', id: 'smoke' },
   gas:       { name: 'GAS TOX.', type: 'throwable', id: 'gas' },
+  repulsion: { name: 'REPULSIÓN', type: 'throwable', id: 'repulsion' },
   beartrap:  { name: 'TRAMPA', type: 'beartrap', id: 'beartrap' },
-  tknife:    { name: 'CUCHI.ARR.', type: 'tknife', id: 'tknife' }
+  tknife:    { name: 'CUCHI.ARR.', type: 'tknife', id: 'tknife' },
+  medkit:    { name: 'MEDKIT', type: 'medkit', id: 'medkit' }
 };
 const MAX_AMMO = { pistol: 12, smg: 20, shotgun: 15, rifle: 30, sniper: 5, bazooka: 3 };
 const RELOAD_MS = { pistol: 1500, smg: 1800, shotgun: 2200, rifle: 2500, sniper: 3000, bazooka: 3500 };
@@ -612,7 +614,8 @@ const SHOP_DATA = [
   { id: 'hypervision', name: 'Hipervisión', type: 'hypervision', price: 2000, stats: 'Ver a todos\na través de paredes\n2 minutos' },
   { id: 'energy', name: 'Energética', type: 'consumable', price: 500, stats: 'Doble Sprint' },
   { id: 'kangaroo', name: 'Canguro', type: 'jumpboost', price: 800, stats: 'Salto x2.0' },
-  { id: 'medkit', name: 'Medkit', type: 'medkit', price: 400, stats: '+50 Vida\nUso 5 segundos' }
+  { id: 'medkit', name: 'Medkit', type: 'medkit', price: 400, stats: '+50 Vida\nUso 5s (0.5x veloc.)\nOcupa slot de objetos' },
+  { id: 'repulsion', name: 'Granada Repulsión', type: 'grenade', price: 1000, stats: 'Empuja a otros jugadores\nvarios metros\nÁrea de efecto' }
 ];
 
 const texLoader = new THREE.TextureLoader(); texLoader.crossOrigin = "Anonymous";
@@ -789,7 +792,9 @@ function spawnDecal(pos, normal, hitObject) {
 }
 
 function spawnThrowable(pos, quat, type, owner) {
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 8), new THREE.MeshStandardMaterial({color: type === 'flashbang' ? 0xffffff : 0x555555})); mesh.position.copy(pos); scene.add(mesh);
+    const color = type === 'flashbang' ? 0xffffff : type === 'repulsion' ? 0x66ccff : 0x555555;
+    const emissive = type === 'repulsion' ? 0x113366 : 0x000000;
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 8), new THREE.MeshStandardMaterial({color, emissive})); mesh.position.copy(pos); scene.add(mesh);
     const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
     // Inercia: la velocidad del jugador (XZ) se suma a la del objeto arrojadizo
     const ivx = (owner && typeof owner.velX === 'number') ? owner.velX : 0;
@@ -1359,6 +1364,75 @@ function detonateFlashbang(pos) {
     playGunSound('flashbang'); spawnParticles(pos, 0xffffff, 15, 6, 0.3);
 }
 
+// Granada de Repulsión: empuja a otros jugadores y bots a varios metros del punto de impacto.
+// No causa daño. Aplica un impulso radial proporcional al inverso de la distancia.
+function detonateRepulsion(pos, owner) {
+    const RADIUS = 7.0;
+    const PUSH_FORCE = 18.0;   // Velocidad horizontal añadida al borde del radio
+    const PUSH_VY = 6.0;       // Componente vertical (pequeño "lift")
+    // Empuje a jugadores activos (excluyendo al lanzador)
+    activePlayers().forEach(p => {
+        if (!p || p.dead) return;
+        if (owner && p === owner) return; // no empujarte a ti mismo
+        const dx = p.cam.position.x - pos.x;
+        const dy = (p.cam.position.y - 0.8) - pos.y;
+        const dz = p.cam.position.z - pos.z;
+        const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+        if (dist > RADIUS) return;
+        const fall = 1 - (dist / RADIUS);
+        // Dirección horizontal normalizada (XZ)
+        const horiz = Math.sqrt(dx*dx + dz*dz) || 0.0001;
+        const nx = dx / horiz, nz = dz / horiz;
+        const force = PUSH_FORCE * fall;
+        // Aplicamos un teleport instantáneo proporcional para "desplazar varios metros".
+        // El motor no tiene física para empujones continuos en jugadores, así que sumamos
+        // el desplazamiento directamente y resolvemos colisiones para no atravesar paredes.
+        const PH_LOCAL = (typeof PH === 'number') ? PH : 1.7;
+        const PR_LOCAL = (typeof PR === 'number') ? PR : 0.35;
+        const pHeight = p.isCrouching ? PH_LOCAL * 0.6 : PH_LOCAL;
+        const targetX = p.cam.position.x + nx * force * 0.18;
+        const targetZ = p.cam.position.z + nz * force * 0.18;
+        const newPos = new THREE.Vector3(targetX, p.cam.position.y, targetZ);
+        const resolved = (typeof resolveCollisions === 'function') ? resolveCollisions(newPos, PR_LOCAL, pHeight) : newPos;
+        p.cam.position.x = resolved.x;
+        p.cam.position.z = resolved.z;
+        // Impulso vertical (despega un poco al jugador)
+        p.vy = Math.max(p.vy, PUSH_VY * fall);
+        // Cancelar Medkit si lo estaba usando: la onda lo interrumpe
+        if ((p.medkitTimer || 0) > 0) cancelMedkit(p, 'onda de repulsión');
+        kfeed(p, '🌀 ¡Empujado por onda de repulsión!');
+    });
+    // Empuje a bots (mover su posición)
+    for (const e of enemies) {
+        if (e.dead) continue;
+        const dx = e.x - pos.x;
+        const dy = (e.y + 1) - pos.y;
+        const dz = e.z - pos.z;
+        const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+        if (dist > RADIUS) continue;
+        const fall = 1 - (dist / RADIUS);
+        const horiz = Math.sqrt(dx*dx + dz*dz) || 0.0001;
+        const nx = dx / horiz, nz = dz / horiz;
+        const push = PUSH_FORCE * fall * 0.18;
+        const ER_LOCAL = (typeof ER === 'number') ? ER : 0.35;
+        const target = new THREE.Vector3(e.x + nx * push, e.y, e.z + nz * push);
+        const resolved = (typeof resolveCollisions === 'function') ? resolveCollisions(target, ER_LOCAL, 1.5) : target;
+        e.x = resolved.x; e.z = resolved.z;
+        // Aturdimiento breve para que sea más notable
+        e.stunTimer = Math.max(e.stunTimer || 0, 0.6);
+    }
+    // VFX: anillo de partículas azules + sonido
+    spawnParticles(pos, 0x66ccff, 24, 7, 0.6);
+    spawnParticles(pos, 'smoke', 10, 2, 0.9);
+    if (audioReady) {
+        try {
+            const now2 = Tone.now();
+            audioSys.gunNoise.triggerAttackRelease('8n', now2);
+            audioSys.mechSynth.triggerAttackRelease('16n', now2 + 0.04);
+        } catch(e){}
+    }
+}
+
 function updateVFX(dt) {
   for (let i = particles.length - 1; i >= 0; i--) {
     const p = particles[i]; p.life -= dt;
@@ -1414,7 +1488,9 @@ function updateVFX(dt) {
       // El fusible sólo avanza cuando ya tocó suelo
       if (t.grounded) t.timer -= dt;
       if (t.grounded && t.timer <= 0) {
-          if (t.type === 'flashbang') detonateFlashbang(t.mesh.position); else if (t.type === 'smoke') { activeSmokes.push({ x: t.mesh.position.x, y: t.mesh.position.y, z: t.mesh.position.z, timer: 10.0 }); playGunSound('smoke'); }
+          if (t.type === 'flashbang') detonateFlashbang(t.mesh.position);
+          else if (t.type === 'smoke') { activeSmokes.push({ x: t.mesh.position.x, y: t.mesh.position.y, z: t.mesh.position.z, timer: 10.0 }); playGunSound('smoke'); }
+          else if (t.type === 'repulsion') detonateRepulsion(t.mesh.position, t.owner);
           scene.remove(t.mesh); activeThrowables.splice(i, 1);
       }
   }
@@ -1811,10 +1887,12 @@ const ITEM_DEFS = {
     mine:      { name: 'MINA', type: 'mine', id: 'mine' },
     tknife:    { name: 'CUCHI.ARR.', type: 'tknife', id: 'tknife', firerate: 600, range: 35 },
     gas:       { name: 'GAS TOX.', type: 'throwable', id: 'gas' },
-    beartrap:  { name: 'TRAMPA', type: 'beartrap', id: 'beartrap' }
+    repulsion: { name: 'REPULSIÓN', type: 'throwable', id: 'repulsion' },
+    beartrap:  { name: 'TRAMPA', type: 'beartrap', id: 'beartrap' },
+    medkit:    { name: 'MEDKIT', type: 'medkit', id: 'medkit' }
 };
 // Iconos para cada id de objeto en HUD/slots
-const ITEM_ICONS = { flashbang: '⚡', smoke: '💨', mine: '🧨', tknife: '🗡', gas: '☣', beartrap: '🪤' };
+const ITEM_ICONS = { flashbang: '⚡', smoke: '💨', mine: '🧨', tknife: '🗡', gas: '☣', repulsion: '🌀', beartrap: '🪤', medkit: '💊' };
  
 function curW(p) { 
     if (p.slot === 0 || p.slot === 1 || p.slot === 2) { const id = p.weapons[p.slot]; return id ? { ...WDATA[id], id } : null; } 
@@ -1860,6 +1938,12 @@ function tryShoot(p) {
           spawnThrowable(p.cam.position, p.cam.quaternion, w.id, p); 
       }
       consumeActiveItem(p);
+      return;
+  }
+  if (w.type === 'medkit') {
+      // Iniciar uso del medkit (5s). El consumo se realiza al completar.
+      if (now - p.lastShot < 800) return; p.lastShot = now;
+      startMedkit(p);
       return;
   }
   if (w.type === 'beartrap') {
@@ -2011,22 +2095,37 @@ function meleeHit(p, w) {
 
 function startReload(p) { const w = curW(p); if (!w || w.type === 'melee' || w.type === 'throwable' || p.reloading) return; if (p.ammo[w.ammoKey] >= MAX_AMMO[w.ammoKey]) return; p.reloading = true; p.reloadLeft = RELOAD_MS[w.ammoKey] || 1500; document.getElementById('ri' + (p.idx + 1)).style.display = 'block'; playReloadSound(p.reloadLeft); }
  
-// Medkit: tarda 5s en aplicarse y cura 50 de vida. Se cancela si te mueres o te disparan no, sólo si te mueres.
+// Medkit: tarda 5s en aplicarse y cura 50 de vida. Se cancela si te mueres o cambias de slot.
+// Mientras lo usas, caminas a 0.5x. Ocupa un slot de objetos varios (granadas, etc).
 function startMedkit(p) {
     if (!p || p.dead) return;
-    if ((p.medkitCount || 0) <= 0) { kfeed(p, '⚠ No tienes Medkits'); return; }
+    if (countItem(p, 'medkit') <= 0) { kfeed(p, '⚠ No tienes Medkits'); return; }
     if ((p.medkitTimer || 0) > 0) return; // ya está usando uno
     if (p.hp >= p.maxHp) { kfeed(p, '⚠ Vida ya al máximo'); return; }
     p.medkitTimer = 5.0;
-    kfeed(p, '💊 Usando Medkit... 5s');
+    kfeed(p, '💊 Usando Medkit... 5s (0.5x veloc.)');
     if (audioReady) { try { audioSys.mechSynth.triggerAttackRelease('16n'); } catch(e){} }
 }
+function cancelMedkit(p, reason) {
+    if (!p) return;
+    if ((p.medkitTimer || 0) <= 0) return;
+    p.medkitTimer = 0;
+    const ind = document.getElementById('medkit-ind' + (p.idx + 1));
+    if (ind) ind.style.display = 'none';
+    if (reason) kfeed(p, `💊 Medkit cancelado (${reason})`);
+}
 function updateMedkit(p, dt) {
-    if (!p || p.dead) { if (p && p.medkitTimer) p.medkitTimer = 0; return; }
+    if (!p || p.dead) { if (p && p.medkitTimer) { p.medkitTimer = 0; const ind0 = document.getElementById('medkit-ind' + (p.idx + 1)); if (ind0) ind0.style.display = 'none'; } return; }
     if ((p.medkitTimer || 0) <= 0) {
         // Si el indicador existe, ocultarlo
         const ind = document.getElementById('medkit-ind' + (p.idx + 1));
         if (ind) ind.style.display = 'none';
+        return;
+    }
+    // Si el jugador cambió de slot (ya no está en el slot del medkit), cancelar.
+    const w = curW(p);
+    if (!w || w.type !== 'medkit') {
+        cancelMedkit(p, 'cambio de slot');
         return;
     }
     p.medkitTimer -= dt;
@@ -2043,18 +2142,17 @@ function updateMedkit(p, dt) {
     }
     if (ind) {
         ind.style.display = 'block';
-        ind.textContent = `💊 Medkit: ${p.medkitTimer.toFixed(1)}s`;
+        ind.textContent = `💊 Medkit: ${p.medkitTimer.toFixed(1)}s (0.5x)`;
     }
     if (p.medkitTimer <= 0) {
         p.medkitTimer = 0;
         if (ind) ind.style.display = 'none';
-        if ((p.medkitCount || 0) > 0) {
-            p.medkitCount--;
-            const heal = Math.min(50, p.maxHp - p.hp);
-            p.hp = Math.min(p.maxHp, p.hp + 50);
-            kfeed(p, `💊 +${heal} Vida (Medkit usado)`);
-            if (audioReady) { try { audioSys.hitSynth.triggerAttackRelease(['C5','E5','G5'], '16n'); } catch(e){} }
-        }
+        // Consumir 1 unidad del slot activo si es medkit
+        const heal = Math.min(50, p.maxHp - p.hp);
+        p.hp = Math.min(p.maxHp, p.hp + 50);
+        kfeed(p, `💊 +${heal} Vida (Medkit usado)`);
+        if (audioReady) { try { audioSys.hitSynth.triggerAttackRelease(['C5','E5','G5'], '16n'); } catch(e){} }
+        consumeActiveItem(p);
     }
 }
 function switchWep(p, s) { 
@@ -2062,7 +2160,10 @@ function switchWep(p, s) {
     if (s === 2 && !p.weapons[2]) return;
     if (s === 3 && (!p.itemSlots[0] || p.itemSlots[0].count <= 0)) return;
     if (s === 4 && (!p.itemSlots[1] || p.itemSlots[1].count <= 0)) return;
-    if (p.slot === s) return; p.slot = s; 
+    if (p.slot === s) return;
+    // Si estaba usando un Medkit, cancelarlo al cambiar de slot
+    if ((p.medkitTimer || 0) > 0) cancelMedkit(p, 'cambio de slot');
+    p.slot = s; 
     if (p.reloading) { p.reloading = false; document.getElementById('ri' + (p.idx + 1)).style.display = 'none'; } 
     let idParaVM = 'knife';
     if (s === 0) idParaVM = 'knife';
@@ -2193,7 +2294,7 @@ function buyShopCursor(p) {
 const SHOP_ICONS = {
     pistol: '🔫', smg: '🔫', shotgun: '🔫', rifle: '🔫', sniper: '🎯', bazooka: '🚀',
     armor50: '🛡', armor100: '🛡',
-    flashbang: '⚡', smoke: '💨', gas: '☣', beartrap: '🪤', mine: '🧨',
+    flashbang: '⚡', smoke: '💨', gas: '☣', repulsion: '🌀', beartrap: '🪤', mine: '🧨',
     tknife: '🗡', hypervision: '👁', energy: '⚡', kangaroo: '🦘', medkit: '💊'
 };
  
@@ -2210,7 +2311,7 @@ function buildShop(p) {
     else if (item.type === 'hypervision') owned = (p.hyperVision || 0) > 0;
     // Items que ocupan slot de objetos varios: "owned" no aplica (son apilables y consumibles).
     // En su lugar, marcamos como `poor` si no hay slot disponible para alojarlos.
-    const itemSlotKinds = ['grenade', 'gas', 'beartrap', 'mine', 'tknife'];
+    const itemSlotKinds = ['grenade', 'gas', 'beartrap', 'mine', 'tknife', 'medkit'];
     let noSlot = false;
     if (itemSlotKinds.includes(item.type) && !canAddItem(p, item.id)) noSlot = true;
     const poor = (p.credits < item.price) || noSlot;
@@ -2300,8 +2401,8 @@ function consumeActiveItem(p) {
 }
  
 function buyItem(p, item) { 
-    // Items que ocupan slot de objetos varios (granadas, gas, trampa, mina, cuchi.arr.)
-    const itemSlotKinds = ['grenade', 'gas', 'beartrap', 'mine', 'tknife'];
+    // Items que ocupan slot de objetos varios (granadas, gas, trampa, mina, cuchi.arr., medkit)
+    const itemSlotKinds = ['grenade', 'gas', 'beartrap', 'mine', 'tknife', 'medkit'];
     if (itemSlotKinds.includes(item.type)) {
         // Verifica que pueda alojarse en alguno de los 2 slots disponibles
         if (!canAddItem(p, item.id)) {
@@ -2329,7 +2430,7 @@ function buyItem(p, item) {
     else if (item.type === 'hypervision') { p.hyperVision = 120.0; kfeed(p, `👁 Hipervisión activa: 2 minutos`); }
     else if (item.type === 'consumable') { p.hasEnergy = true; document.getElementById('nrg' + (p.idx+1)).style.opacity = 1; kfeed(p, `⚡ Energía Bebida: ¡Sprint Mejorado!`); }
     else if (item.type === 'jumpboost') { p.hasKangaroo = true; kfeed(p, `🦘 Canguro: salto x2.0`); }
-    else if (item.type === 'medkit') { p.medkitCount = (p.medkitCount || 0) + 1; kfeed(p, `💊 Medkit en inventario (x${p.medkitCount}). Pulsa H para usar (5s).`); }
+    else if (item.type === 'medkit') { addItem(p, 'medkit', 1); kfeed(p, `💊 Medkit en inventario. Equípalo y mantén disparo para usar (5s, 0.5x veloc.)`); }
     buildShop(p); 
 }
 
@@ -2370,7 +2471,12 @@ function updateP(p, dt, mx, mz, dyaw, dpitch, isSprinting, jumpPulse) {
       const it = p.itemSlots[p.slot - 3];
       if (it && it.id === 'tknife') knifeSpeedMult = 1.5;
   }
-  let speedMult = (p.isCrouching ? 0.5 : p.isAiming ? 0.7 : isSprinting ? currentSprintMult : 1.0) * knifeSpeedMult; const spd = 4.5 * speedMult * dt;
+  let speedMult = (p.isCrouching ? 0.5 : p.isAiming ? 0.7 : isSprinting ? currentSprintMult : 1.0) * knifeSpeedMult;
+  // Mientras se usa el Medkit (5s), velocidad reducida a 0.5x (sobreescribe sprint).
+  if ((p.medkitTimer || 0) > 0) {
+      speedMult = 0.5;
+  }
+  const spd = 4.5 * speedMult * dt;
   // Velocidad del jugador en m/s (usada para inercia en objetos arrojadizos)
   p.velX = mv.x * 4.5 * speedMult;
   p.velZ = mv.z * 4.5 * speedMult;
@@ -2551,7 +2657,14 @@ document.addEventListener('keydown', e => {
   if (e.code === BIND_P1.wepPrev) cycleWeapon(P1, -1);
   if (e.code === BIND_P1.wepNext) cycleWeapon(P1, +1);
   if (e.code === BIND_P1.reload) startReload(P1);
-  if (e.code === BIND_P1.medkit) startMedkit(P1);
+  if (e.code === BIND_P1.medkit) {
+      // Atajo: si hay un slot de objetos varios con medkit, lo selecciona y empieza a usarlo.
+      let mkSlot = -1;
+      if (P1.itemSlots[0] && P1.itemSlots[0].id === 'medkit' && P1.itemSlots[0].count > 0) mkSlot = 3;
+      else if (P1.itemSlots[1] && P1.itemSlots[1].id === 'medkit' && P1.itemSlots[1].count > 0) mkSlot = 4;
+      if (mkSlot >= 0) { switchWep(P1, mkSlot); startMedkit(P1); }
+      else kfeed(P1, '⚠ No tienes Medkits');
+  }
 });
 document.addEventListener('keyup', e => { keys[e.code] = false; if (e.code === BIND_P1.crouch) P1.isCrouching = false; });
 document.addEventListener('mousemove', e => { if (!locked || P1.shopOpen || isMobile) return; const s = P1.isAiming ? 0.0009 : 0.0018; P1.yaw -= e.movementX * s; P1.pitch -= e.movementY * s; P1.pitch = Math.max(-Math.PI * .44, Math.min(Math.PI * .44, P1.pitch)); });
@@ -2830,13 +2943,13 @@ function updateHUD(p) {
   document.getElementById('arm' + n).textContent = p.maxArmor ? `${Math.round(p.armor)}/${p.maxArmor}` : '—'; 
   document.getElementById('armf' + n).style.width = (p.maxArmor ? Math.max(0, p.armor / p.maxArmor * 100) : 0) + '%'; 
   document.getElementById('cr' + n).textContent = p.credits;
-  // Indicador de Medkit en HUD (visible si hay al menos uno)
+  // Indicador de Medkit en HUD (visible si hay al menos uno en slots de objetos)
   const mkEl = document.getElementById('mk' + n);
   if (mkEl) {
-      const cnt = p.medkitCount || 0;
+      const cnt = countItem(p, 'medkit');
       if (cnt > 0) {
           mkEl.style.display = 'block';
-          mkEl.textContent = `💊 MEDKIT ×${cnt} · H`;
+          mkEl.textContent = `💊 MEDKIT ×${cnt}`;
       } else {
           mkEl.style.display = 'none';
       }
